@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mtgcard"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Render Magic: The Gathering cards as ASCII/Unicode art in the terminal."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -24,10 +24,13 @@ dependencies = ["rich>=13.0"]
 art = ["Pillow>=9.0"]
 
 [project.urls]
-Homepage = "https://github.com/example/mtgcard"
+Homepage = "https://github.com/10mmiT/mtgcard"
 
 [project.scripts]
 mtgcard = "mtgcard:main"
 
 [tool.setuptools]
 py-modules = ["mtgcard"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mtgcard.__version__" }

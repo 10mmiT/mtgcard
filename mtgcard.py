@@ -24,11 +24,12 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 from urllib import error, parse, request
 
 try:
     from rich.console import Console
+    from rich.markup import escape
     from rich.text import Text
 except ImportError:
     sys.stderr.write(
@@ -48,7 +49,7 @@ except ImportError:  # pragma: no cover
 __version__ = "1.0.0"
 
 API_BASE = "https://api.scryfall.com"
-USER_AGENT = f"mtgcard/{__version__} (https://github.com/example/mtgcard)"
+USER_AGENT = f"mtgcard/{__version__} (https://github.com/10mmiT/mtgcard)"
 CACHE_DIR = Path(os.path.expanduser("~/.cache/mtgcard"))
 CACHE_TTL = 60 * 60 * 24 * 7  # 7 days
 PANEL_WIDTH = 40  # interior width in characters
@@ -135,6 +136,25 @@ def _write_json_cache(key: str, data: dict) -> None:
         pass  # caching is best-effort
 
 
+def prune_cache() -> None:
+    """Delete cache files older than CACHE_TTL (best-effort)."""
+    try:
+        entries = list(CACHE_DIR.iterdir())
+    except OSError:
+        return
+    cutoff = time.time() - CACHE_TTL
+    for path in entries:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+class MtgCardError(Exception):
+    """A user-facing error: printed to stderr, exit code 1."""
+
+
 def _http_get(url: str, accept: str = "application/json") -> bytes:
     req = request.Request(
         url, headers={"User-Agent": USER_AGENT, "Accept": accept}
@@ -172,37 +192,59 @@ def fetch_card(
 ) -> dict:
     """Fetch a card from Scryfall, using the cache when possible.
 
-    Raises SystemExit with a friendly message on 404 / not found.
+    Raises MtgCardError with a friendly message on any failure.
     """
     if random_card:
         # Random cards are never cached (that would defeat the purpose).
-        return _api_get_json(f"{API_BASE}/cards/random")
-
-    params = {"fuzzy": name}
-    if set_code:
-        params["set"] = set_code.lower()
-    query = parse.urlencode(params)
-    url = f"{API_BASE}/cards/named?{query}"
-    cache_key = f"named:{query}"
+        url = f"{API_BASE}/cards/random"
+        if set_code:
+            url += "?" + parse.urlencode({"q": f"set:{set_code.lower()}"})
+        cache_key = None
+    else:
+        params = {"fuzzy": name}
+        if set_code:
+            params["set"] = set_code.lower()
+        query = parse.urlencode(params)
+        url = f"{API_BASE}/cards/named?{query}"
+        cache_key = f"named:{query}"
 
     try:
         return _api_get_json(url, cache_key=cache_key)
     except error.HTTPError as exc:
-        if exc.code == 404:
-            _handle_not_found(name)
-        raise SystemExit(f"Scryfall API error ({exc.code}): {exc.reason}")
+        body = _error_body(exc)
+        if exc.code == 404 and not random_card:
+            _handle_not_found(name, body)
+        details = body.get("details") or exc.reason
+        raise MtgCardError(f"Scryfall API error ({exc.code}): {details}")
     except error.URLError as exc:
-        raise SystemExit(f"Network error: {exc.reason}")
+        raise MtgCardError(f"Network error: {exc.reason}")
+    except json.JSONDecodeError:
+        raise MtgCardError("Scryfall returned an invalid response.")
 
 
-def _handle_not_found(name: Optional[str]) -> "None":
-    console = Console(stderr=True)
-    console.print(f"[red]Card not found:[/red] {name!r}")
+def _error_body(exc: error.HTTPError) -> dict:
+    """Parse Scryfall's JSON error object from an HTTPError, if present."""
+    try:
+        data = json.loads(exc.read())
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError, ValueError):
+        return {}
+
+
+def _handle_not_found(name: Optional[str], body: dict) -> "None":
+    console = Console(stderr=True, highlight=False)
+    if body.get("type") == "ambiguous":
+        console.print(
+            f"[red]Too many cards match[/red] {escape(repr(name))}; "
+            "be more specific."
+        )
+    else:
+        console.print(f"[red]Card not found:[/red] {escape(repr(name))}")
     suggestions = autocomplete(name or "")
     if suggestions:
         console.print("[yellow]Did you mean:[/yellow]")
         for s in suggestions:
-            console.print(f"  • {s}")
+            console.print(f"  • {escape(s)}")
     raise SystemExit(1)
 
 
@@ -250,11 +292,6 @@ def _render_symbol(sym: str) -> Text:
     return Text(sym, style="grey85")
 
 
-def mana_plain_width(text_str: str) -> int:
-    """Approximate display width of a mana string after symbol substitution."""
-    return len(render_mana(text_str).plain)
-
-
 # ---------------------------------------------------------------------------
 # Panel rendering
 # ---------------------------------------------------------------------------
@@ -268,39 +305,31 @@ class Panel:
         self.border = border_style
         self.lines: list[Text] = []
 
-    def _bar(self, left: str, fill: str, right: str) -> Text:
-        return Text(left + fill * self.width + right, style=self.border)
+    def _bar(self, left: str, fill: str, right: str) -> None:
+        self.lines.append(
+            Text(left + fill * self.width + right, style=self.border)
+        )
 
-    def top(self) -> Text:
-        return self._bar("╭", "─", "╮")
+    def top(self) -> None:
+        self._bar("╭", "─", "╮")
 
-    def bottom(self) -> Text:
-        return self._bar("╰", "─", "╯")
+    def bottom(self) -> None:
+        self._bar("╰", "─", "╯")
 
-    def divider(self) -> Text:
-        return self._bar("├", "─", "┤")
+    def divider(self) -> None:
+        self._bar("├", "─", "┤")
 
-    def _wrap_line(self, content: Text) -> Text:
-        """Pad/truncate a Text to exactly self.width, wrap with borders."""
-        plain_len = len(content.plain)
-        if plain_len < self.width:
-            content = content.copy()
-            content.append(" " * (self.width - plain_len))
-        elif plain_len > self.width:
-            content = content[: self.width]
+    def row(self, content: Text) -> None:
+        """Pad/truncate a Text to exactly self.width cells, add borders."""
+        content = content.copy()
+        content.truncate(self.width, pad=True)
         row = Text("│", style=self.border)
         row.append_text(content)
         row.append("│", style=self.border)
-        return row
-
-    def row(self, content: Text) -> None:
-        self.lines.append(self._wrap_line(content))
+        self.lines.append(row)
 
     def blank(self) -> None:
         self.row(Text(""))
-
-    def raw(self, line: Text) -> None:
-        self.lines.append(line)
 
     def art_row(self, ansi_line: str) -> None:
         """Embed a raw ANSI half-block art line as a bordered panel row."""
@@ -319,14 +348,11 @@ class Panel:
                     rendered.stylize(style)
                 self.row(rendered)
 
-    def render_lines(self) -> list[Text]:
-        return self.lines
-
 
 def _split_left_right(left: Text, right: Text, width: int) -> Text:
     """Compose a line with `left` flushed left and `right` flushed right."""
     combined = left.copy()
-    gap = width - len(left.plain) - len(right.plain)
+    gap = width - left.cell_len - right.cell_len
     if gap < 1:
         gap = 1
     combined.append(" " * gap)
@@ -352,35 +378,34 @@ def build_face_panel(
     name = face.get("name", "???")
     cost = face.get("mana_cost", "") or ""
 
-    panel.raw(panel.top())
+    panel.top()
 
     # Name + mana cost on the top line.
     cost_text = render_mana(cost)
-    name_avail = width - len(cost_text.plain) - 1
-    name_text = Text(name[:name_avail] if name_avail > 0 else "", style="bold")
+    name_avail = max(0, width - cost_text.cell_len - 1)
+    name_text = Text(name, style="bold")
+    name_text.truncate(name_avail, overflow="ellipsis")
     panel.row(_split_left_right(name_text, cost_text, width))
 
     # Art window inside the frame, with an artist caption.
     if art_lines:
-        panel.raw(panel.divider())
+        panel.divider()
         for line in art_lines:
             panel.art_row(line)
         artist = face.get("artist") or card.get("artist")
         if artist:
             caption = Text(f"Illus. {artist}", style="dim italic")
-            if len(caption.plain) > width:
-                caption = caption[:width]
-            pad = width - len(caption.plain)
-            row = Text(" " * pad) if pad > 0 else Text()
+            caption.truncate(width, overflow="ellipsis")
+            row = Text(" " * (width - caption.cell_len))
             row.append_text(caption)
             panel.row(row)
 
-    # Type line.
+    # Type line (wrapped; long subtype lists don't fit on one line).
     type_line = face.get("type_line", "")
     if type_line:
-        panel.row(Text(type_line[:width], style="italic grey85"))
+        panel.text_block(type_line, style="italic grey85")
 
-    panel.raw(panel.divider())
+    panel.divider()
 
     # Rules / oracle text.
     oracle = face.get("oracle_text", "") or ""
@@ -394,10 +419,10 @@ def build_face_panel(
     # Flavor text in dim italics, separated by a divider.
     flavor = face.get("flavor_text")
     if flavor:
-        panel.raw(panel.divider())
+        panel.divider()
         panel.text_block(flavor, style="dim italic")
 
-    panel.raw(panel.divider())
+    panel.divider()
 
     # Bottom line: set/rarity on the left, P/T or loyalty on the right.
     set_code = (card.get("set") or "").upper()
@@ -416,8 +441,8 @@ def build_face_panel(
         right = Text(f"⛨{face['defense']}", style="bold")
 
     panel.row(_split_left_right(left, right, width))
-    panel.raw(panel.bottom())
-    return panel.render_lines()
+    panel.bottom()
+    return panel.lines
 
 
 _PW_PREFIX_RE = re.compile(r"^([+\-−]?\d+|0|[+\-−]X):\s")
@@ -480,7 +505,7 @@ def join_panels_side_by_side(panels: list[list[Text]]) -> list[Text]:
                 row.append_text(panel[i])
             else:
                 # pad with blanks matching panel width
-                row.append(" " * len(panel[0].plain))
+                row.append(" " * panel[0].cell_len)
         rows.append(row)
     return rows
 
@@ -488,10 +513,6 @@ def join_panels_side_by_side(panels: list[list[Text]]) -> list[Text]:
 # ---------------------------------------------------------------------------
 # Terminal art (ANSI half-blocks)
 # ---------------------------------------------------------------------------
-
-
-def _supports_truecolor() -> bool:
-    return os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
 
 
 def _download_art(face: dict, card: dict) -> Optional[Path]:
@@ -513,15 +534,11 @@ def _download_art(face: dict, card: dict) -> Optional[Path]:
         return None
 
 
-def _rgb_escape(r: int, g: int, b: int, truecolor: bool, fg: bool) -> str:
+def _rgb_escape(r: int, g: int, b: int, fg: bool) -> str:
+    # Always emit truecolor; rich downgrades it to whatever the terminal
+    # supports (256 / 16 colors) when the line is printed.
     layer = 38 if fg else 48
-    if truecolor:
-        return f"\x1b[{layer};2;{r};{g};{b}m"
-    # 256-color cube approximation.
-    def to_cube(v: int) -> int:
-        return 0 if v < 48 else (5 if v > 230 else round((v - 35) / 40))
-    idx = 16 + 36 * to_cube(r) + 6 * to_cube(g) + to_cube(b)
-    return f"\x1b[{layer};5;{idx}m"
+    return f"\x1b[{layer};2;{r};{g};{b}m"
 
 
 def render_art(face: dict, card: dict, target_cols: int) -> Optional[list[str]]:
@@ -549,7 +566,6 @@ def render_art(face: dict, card: dict, target_cols: int) -> Optional[list[str]]:
     except Exception:  # pragma: no cover - corrupt cache
         return None
 
-    truecolor = _supports_truecolor()
     w, h = img.size
     scale = target_cols / w
     new_w = target_cols
@@ -566,8 +582,8 @@ def render_art(face: dict, card: dict, target_cols: int) -> Optional[list[str]]:
             tr, tg, tb = px[x, y]
             br, bg, bb = px[x, y + 1]
             parts.append(
-                _rgb_escape(tr, tg, tb, truecolor, fg=True)
-                + _rgb_escape(br, bg, bb, truecolor, fg=False)
+                _rgb_escape(tr, tg, tb, fg=True)
+                + _rgb_escape(br, bg, bb, fg=False)
                 + "▀"
             )
         parts.append("\x1b[0m")
@@ -588,10 +604,15 @@ def display_card(card: dict, console: Console, show_art: bool) -> None:
     multi = len(faces) >= 2
     side_by_side = multi and term_width >= (PANEL_WIDTH + 2) * len(faces) + 2
 
+    # Split / adventure / flip cards share one image across faces: show it
+    # only on the first face instead of downloading and drawing it twice.
+    per_face_art = multi and all(f.get("image_uris") for f in faces)
+
     panels = []
-    for face in faces:
+    for i, face in enumerate(faces):
         # Render art at the panel's interior width so it frames inside the box.
-        art_lines = render_art(face, card, PANEL_WIDTH) if show_art else None
+        want_art = show_art and (i == 0 or per_face_art)
+        art_lines = render_art(face, card, PANEL_WIDTH) if want_art else None
         panels.append(build_face_panel(face, card, PANEL_WIDTH, art_lines))
 
     _print_panels(console, panels, side_by_side=side_by_side)
@@ -664,16 +685,33 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     console = Console(no_color=args.no_color, highlight=False)
+    err = Console(stderr=True, highlight=False)
+
+    # Pixel art is nothing but color: without it the art becomes a wall of
+    # plain '▀' characters, so skip it when colors are off or output is piped.
+    show_art = args.art
+    if show_art and (
+        args.no_color or not console.is_terminal or console.color_system is None
+    ):
+        err.print(
+            "[yellow]Note:[/yellow] skipping art (needs a color terminal)."
+        )
+        show_art = False
+
+    prune_cache()
 
     try:
         card = fetch_card(name, args.set_code, args.random)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
+    except MtgCardError as exc:
+        err.print(f"[red]Error:[/red] {escape(str(exc))}")
+        return 1
     except Exception as exc:  # pragma: no cover
-        Console(stderr=True).print(f"[red]Error:[/red] {exc}")
+        err.print(f"[red]Error:[/red] {escape(str(exc))}")
         return 1
 
-    display_card(card, console, show_art=args.art)
+    display_card(card, console, show_art=show_art)
     return 0
 
 

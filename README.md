@@ -25,8 +25,8 @@ truecolor pixel-art of the actual card artwork.
 ## Features
 
 - **Fuzzy name search** via Scryfall's `cards/named?fuzzy=` endpoint.
-- **Helpful 404s** — a typo shows "did you mean" suggestions from the
-  autocomplete endpoint.
+- **Helpful 404s** — a typo (or a name that matches too many cards) shows
+  "did you mean" suggestions from the autocomplete endpoint.
 - **Color-coded frames** by color identity (white/blue/black/red/green,
   gold for multicolor, gray for colorless/artifact).
 - **Mana symbols** like `{2}{W}{U}` rendered as compact colored glyphs, in the
@@ -82,7 +82,7 @@ mtgcard [name ...] [--set CODE] [--art] [--no-color] [--random]
 | Option        | Description                                                     |
 |---------------|-----------------------------------------------------------------|
 | `name`        | Card name (fuzzy matched). Quote names with spaces or `//`.      |
-| `--set CODE`  | Pin to a specific printing (3–5 letter set code, e.g. `lea`).    |
+| `--set CODE`  | Pin to a printing (e.g. `lea`); with `--random`, pick from that set. |
 | `--art`       | Show the card artwork as terminal pixel art above the panel.     |
 | `--no-color`  | Disable all color output.                                        |
 | `--random`    | Fetch a random card (ignores `name`).                            |
@@ -97,6 +97,7 @@ mtgcard "Delver of Secrets"                # double-faced
 mtgcard "Fire // Ice"                      # split card
 mtgcard "Black Lotus" --set lea --art      # pinned printing + artwork
 mtgcard --random                           # surprise me
+mtgcard --random --set lea                 # random card from Alpha
 ```
 
 ## Terminal art notes
@@ -109,11 +110,15 @@ bottom pixel).
 
 - **Truecolor** (24-bit) is used when your terminal advertises it via the
   `COLORTERM=truecolor` (or `24bit`) environment variable.
-- Otherwise it **falls back to 256-color** mode automatically.
+- Otherwise rich **falls back to 256 or 16 colors** automatically.
+- Art is **skipped** with `--no-color` or when output isn't a terminal
+  (piped or redirected), since without color it is only block characters.
 - If **Pillow isn't installed** or the card has **no image**, art is skipped
   with a short notice — the text panel still renders.
 
-For double-faced cards each face frames its own art and artist.
+For double-faced cards each face frames its own art and artist. Split,
+adventure and flip cards share one image, so it is shown once, on the first
+face.
 
 Downloaded art is cached next to the JSON in `~/.cache/mtgcard/`.
 
@@ -168,8 +173,8 @@ if (Get-Command mtgcard -ErrorAction SilentlyContinue) {
 ## Cache
 
 Card JSON and downloaded art live in `~/.cache/mtgcard/`, keyed by request and
-valid for 7 days. Random cards are never cached. Delete the directory any time
-to clear it:
+valid for 7 days. Expired files are deleted automatically on the next run.
+Random cards are never cached. Delete the directory any time to clear it:
 
 ```bash
 rm -rf ~/.cache/mtgcard
